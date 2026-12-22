@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PMP / Smepmp Configurator (16 regions)</title>
+<style>body{margin:0}</style>
+</head>
+<body>
+<div id="pmp-app"></div>
+<script>
+/*!
+ * PMP / Smepmp Configurator (16 regions, RV32)
+ * Copyright 2026 MT.BOUCHAHDA
+ * SPDX-License-Identifier: Apache-2.0
+ * Ref: RISC-V Privileged Architecture 20211203 + Smepmp 1.0 (12/2021)
+ * Implementation notes: granularity G=0; physical address width 32 or 34 bits; mseccfg.RLB is writable (Smepmp 1.0).
+ */
+(function (root) {
+'use strict';
+
+/* ======================= CORE (no DOM) ======================= */
+const N = 16;
+const AM = ['OFF', 'TOR', 'NA4', 'NAPOT'];
+const NAMES = {'---':'Access Exception','--x':'Execute-only','-w-':'Write-only','-wx':'Write/Execute',
+  'r--':'Read-only','r-x':'Read/Execute','rw-':'Read/Write','rwx':'Read/Write/Execute'};
+
+/* Truth table for mseccfg.MML = 1, key = L R W X -> [M-mode, U-mode, label] */
+const T1 = {
+ '0000':['---','---','Inaccessible region (Access Exception)'],
+ '0001':['---','--x','Execute-only region (U-mode)'],
+ '0010':['rw-','r--','Shared data region: M read/write, U read-only'],
+ '0011':['rw-','rw-','Shared data region: read/write for M and U'],
+ '0100':['---','r--','Read-only region (U-mode)'],
+ '0101':['---','r-x','Read/Execute region (U-mode)'],
+ '0110':['---','rw-','Read/Write region (U-mode)'],
+ '0111':['---','rwx','Read/Write/Execute region (U-mode)'],
+ '1000':['---','---','Locked inaccessible region'],
+ '1001':['--x','---','Locked execute-only region (M-mode)'],
+ '1010':['--x','--x','Locked shared code region: execute-only for M and U'],
+ '1011':['r-x','--x','Locked shared code region: U executes only, M reads/executes'],
+ '1100':['r--','---','Locked read-only region (M-mode)'],
+ '1101':['r-x','---','Locked read/execute region (M-mode)'],
+ '1110':['rw-','---','Locked read/write region (M-mode)'],
+ '1111':['r--','r--','Locked shared data region: read-only for M and U']
+};
+
+const S = { pa:34, mml:false, mmwp:false, rlb:false, strict:false, regs:[], pend:[] };   /* pend[i]: pmpcfg byte written for region i but not (yet) legal */
+const newReg = () => ({a:0, l:0, r:0, w:0, x:0, addr:'0'});
+function init() {
+  S.mml = S.mmwp = S.rlb = false;
+  S.regs = Array.from({length:N}, newReg);
+  S.pend = Array(N).fill(null);
+}
+init();
+
+/* Smepmp 1.0, rule 4b: with MML=1 and RLB=0, adding an executable rule that is M-mode-only
+   (LRWX = 1001, 1101) or a locked Shared-Region (1010, 1011) is not possible: the whole pmpcfg write (L, A, R, W, X) is ignored. */
+const BANNED_EXEC = new Set(['1001', '1010', '1011', '1101']);
+const KEY = g => '' + g.l + g.r + g.w + g.x;
+const execRuleBlocked = g => S.mml && !S.rlb && BANNED_EXEC.has(KEY(g));   /* enforced when MML=1 and RLB=0 */
+const hex = (v, w = 8) => '0x' + v.toString(16).toUpperCase().padStart(w, '0');
+const bitsStr = g => (g.r?'r':'-') + (g.w?'w':'-') + (g.x?'x':'-');
+const cfgByte = g => g.r | (g.w<<1) | (g.x<<2) | (g.a<<3) | (g.l<<7);
+const mseccfg = () => (S.mml?1:0) | (S.mmwp?2:0) | (S.rlb?4:0);
+/* RLB cannot be set once it is 0 and any entry (even OFF) has L=1. Returns false if the write is ignored. */
+function setRLB(v) {
+  if (v && !S.rlb && S.regs.some(g => g.l)) return false;
+  S.rlb = !!v; return true;
+}
+
+/* Strict hex parsing: returns BigInt or null when invalid (max `digits` hex digits). */
+function parseHex(s, digits = 8) {
+  s = String(s ?? '').trim().replace(/^0x/i, '').replace(/_/g, '');
+  if (s === '') return 0n;
+  return new RegExp(`^[0-9a-f]{1,${digits}}$`, 'i').test(s) ? BigInt('0x' + s) : null;
+}
+const addrMask = () => S.pa === 32 ? 0x3FFFFFFFn : 0xFFFFFFFFn;   /* PA=32: pmpaddr[31:30] hardwired to 0 */
+const addrOf = i => (parseHex(S.regs[i].addr) ?? 0n) & addrMask();
+
+/* Reserved WARL combination when MML=0: R=0, W=1 */
+const reserved = (r, w) => !S.mml && !r && !!w;
+
+/* Locking rules: L=1 is enforced unless RLB=1. A locked TOR entry i also locks pmpaddr[i-1]. */
+const cfgLocked  = i => !S.rlb && S.regs[i].l === 1;
+const torLocks   = i => i + 1 < N && S.regs[i+1].l === 1 && S.regs[i+1].a === 1;
+const addrLocked = i => !S.rlb && (S.regs[i].l === 1 || torLocks(i));
+
+/* Region bounds [lo, hi[ ; null if OFF or if the TOR range is empty. */
+function bounds(i) {
+  const g = S.regs[i];
+  if (g.a === 0) return null;
+  const a = addrOf(i);
+  if (g.a === 1) {                                     /* TOR: pmpaddr[i-1] <= y < pmpaddr[i] */
+    const lo = i ? addrOf(i-1) << 2n : 0n, hi = a << 2n;
+    return lo < hi ? {lo, hi, n:null, tor:true} : null;
+  }
+  if (g.a === 2) return {lo:a<<2n, hi:(a<<2n)+4n, n:null};   /* NA4 */
+  let t = 0n; while (t < 32n && ((a >> t) & 1n) === 1n) t++;   /* NAPOT: N trailing ones */
+  const base = (a & ~((1n<<t)-1n)) << 2n;
+  return {lo:base, hi:base + (1n << (t+3n)), n:Number(t)};
+}
+
+function perms(g) {
+  if (S.mml) { const t = T1['' + g.l + g.r + g.w + g.x]; return {m:t[0], u:t[1], label:t[2]}; }
+  const own = bitsStr(g);
+  return g.l
+    ? {m:own,   u:own, label:'MML=0, locked region: permission bits also enforced in M-mode'}
+    : {m:'rwx', u:own, label:'MML=0, unlocked region: M-mode ignores the permission bits'};
+}
+
+/* q = {addr:BigInt, type:'load'|'store'|'fetch', cur:'M'|'U', mprv:bool, mpp:'M'|'U'} */
+function checkAccess(q) {
+  const addr = q.addr & ((1n << 34n) - 1n);                     /* RV32: 34-bit physical address */
+  const viaMprv = q.type !== 'fetch' && q.cur === 'M' && !!q.mprv;
+  const priv = viaMprv ? q.mpp : q.cur;
+  const matches = [], size = q.size || 1;
+  for (let i = 0; i < N; i++) {
+    const b = bounds(i);
+    if (b && addr < b.hi && addr + BigInt(size) > b.lo) matches.push(i);   /* any byte matches */
+  }
+  const r = {...q, addr, priv, viaMprv, matches, idx: matches.length ? matches[0] : -1};
+  const pos = {load:0, store:1, fetch:2}[q.type];
+  r.partial = false;
+  if (r.idx >= 0) {
+    const p = perms(S.regs[r.idx]), b = bounds(r.idx);
+    r.partial = addr < b.lo || addr + BigInt(size) > b.hi;   /* the whole access must be inside the entry */
+    r.p = priv === 'M' ? p.m : p.u; r.label = p.label; r.ok = !r.partial && r.p[pos] !== '-';
+  } else {
+    /* No matching region (Smepmp table):
+       MMWP=1                 -> denied for every mode and access
+       MMWP=0, S/U-mode       -> denied
+       MMWP=0, M-mode, MML=0  -> granted (ignored)
+       MMWP=0, M-mode, MML=1  -> R/W granted (ignored), X (fetch) denied */
+    r.ok = !S.mmwp && priv === 'M' && (!S.mml || q.type !== 'fetch');
+  }
+  return r;
+}
+
+/* Export: boot sequence starting from PMP reset.
+   1) pmpaddr  2) pmpcfg with MML=0 (rule 4b entries must be written now)  3) mseccfg  4) entries using R=0,W=1. */
+function exportPlan() {
+  const word = f => [0,1,2,3].map(n => [0,1,2,3].reduce((v, j) => v + f(S.regs[4*n+j]) * 2 ** (8*j), 0));
+  const late = g => S.mml && !g.r && !!g.w;
+  const first = word(g => late(g) ? 0 : cfgByte(g)), full = word(cfgByte), sec = mseccfg() & 3;
+  const needRLB = S.regs.some(g => late(g) && BANNED_EXEC.has(KEY(g)));   /* 1010, 1011 */
+  const warnings = [];
+  if (needRLB || S.rlb) warnings.push('This sequence needs a core that implements mseccfg.RLB.');
+  if (S.pend.some(b => b !== null)) warnings.push('Rejected pmpcfg bytes (red) are not exported.');
+  if (S.mml && !S.regs.some(g => g.a && g.l && !late(g) && perms(g).m.includes('x'))) warnings.push('No M-mode executable region in place when MML is set: M-mode code will fault.');
+  const ops = [], rlbOp = set => ({csr:'0x747', name:'mseccfg.RLB', value:4, set, clear:!set});
+  if (needRLB || S.rlb) ops.push(rlbOp(true));   /* must precede any locked entry */
+  S.regs.forEach((g, i) => ops.push({csr:`pmpaddr${i}`, value:Number(addrOf(i))}));
+  first.forEach((v, n) => ops.push({csr:`pmpcfg${n}`, value:v}));
+  if (sec) ops.push({csr:'0x747', name:'mseccfg', value:sec, set:true});
+  full.forEach((v, n) => { if (v !== first[n]) ops.push({csr:`pmpcfg${n}`, value:v}); });
+  if (needRLB && !S.rlb) ops.push(rlbOp(false));
+  return {ops, warnings};
+}
+function exportCode(lang) {
+  const {ops, warnings} = exportPlan();
+  const note = ['Generated by PMP / Smepmp Configurator. Run in M-mode, starting from PMP reset.',
+    'Check that the code running this sequence stays accessible at every step.', ...warnings.map(w => 'WARNING: ' + w)];
+  if (lang === 'asm') return [...note.map(t => '# ' + t), '.macro PMP_INIT',
+    ...ops.flatMap(o => [`    li   t0, ${hex(o.value)}`, `    ${o.set ? 'csrs' : o.clear ? 'csrc' : 'csrw'} ${o.csr}, t0${o.name ? '    # ' + o.name : ''}`]), '.endm', ''].join('\n');
+  return [...note.map(t => '/* ' + t + ' */'), '#include <stdint.h>', '', 'static inline void pmp_init(void)', '{',
+    ...ops.map(o => `    __asm__ volatile ("${o.set ? 'csrs' : o.clear ? 'csrc' : 'csrw'} ${o.csr}, %0" :: "r"((uint32_t)${hex(o.value)}u));${o.name ? ' /* ' + o.name + ' */' : ''}`), '}', ''].join('\n');
+}
+
+/* Size parser: bytes, 0x hex, or number + unit (B, KB, MB, GB = powers of 1024). Returns BigInt or null. */
+function parseSize(str) {
+  const m = /^\s*(0x[0-9a-f]+|\d+)\s*(b|kb|k|mb|m|gb|g)?\s*$/i.exec(String(str ?? ''));
+  if (!m) return null;
+  const unit = {b:0n, k:10n, kb:10n, m:20n, mb:20n, g:30n, gb:30n}[(m[2] || 'b').toLowerCase()];
+  return BigInt(m[1]) << unit;
+}
+/* Reverse NAPOT computation: start + size -> pmpaddr = (start>>2) | (size/8 - 1). */
+function napotEncode(startStr, sizeStr) {
+  const start = parseHex(startStr, 9);
+  if (start === null) return {err:'Start address must be hexadecimal (max 9 digits).'};
+  const size = parseSize(sizeStr);
+  if (size === null) return {err:'Size must be bytes, hex (0x400000) or a number with a unit (4KB, 1MB, 2GB).'};
+  if (size === 4n) return {err:`A 4-byte region cannot use NAPOT: use NA4 with pmpaddr = ${hex(start >> 2n)}.`};
+  if (size < 8n || (size & (size - 1n)) !== 0n) return {err:'Size must be a power of two, at least 8 bytes.'};
+  if (start % size !== 0n) return {err:`Start must be aligned to the size. Nearest aligned start: ${hex(start / size * size)}.`};
+  const a = (start >> 2n) | ((size >> 3n) - 1n);
+  if (a > addrMask()) return {err:`Region is out of range for a ${S.pa}-bit physical address.`};
+  return {a, hex:hex(a), n:size.toString(2).length - 4, start, end:start + size, size};
+}
+
+/* ---- pmpcfgN write: one 32-bit value, byte j -> region 4N+j ---- */
+const regFromByte = b => ({r:b & 1, w:(b >> 1) & 1, x:(b >> 2) & 1, a:(b >> 3) & 3, l:(b >> 7) & 1});
+function parseCfgText(t) {
+  const s = String(t ?? '').trim().replace(/^0x/i, '').replace(/_/g, '');
+  if (s === '') return {err:'Enter a hex value (up to 8 digits).'};
+  const v = parseHex(s, 8);
+  return v === null ? {err:'Not a valid 32-bit hexadecimal value.'} : {v, digits:s.length};
+}
+/* Legality of one pmpcfg byte written to region i (depends on MML, locks, mode).
+   Illegal write semantics:
+   - MML=0, R=0 & W=1 (reserved, WARL): L and A ARE updated, only R, W and X are not written  -> partial:true
+   - MML=1 and RLB=0, rule 4b (LRWX = 1001, 1010, 1011, 1101): the WHOLE write is ignored (L, A, R, W, X all unchanged)
+   - bits 6:5 != 0, or locked region: the whole write is ignored. */
+function cfgByteCheck(i, b) {
+  const cur = S.regs[i], nw = regFromByte(b);
+  if (b === cfgByte(cur)) return {ok:true};                            /* unchanged byte: no-op */
+  if (b & 0x60) return {ok:false, partial:false, msg:'bits 6:5 are reserved and must be 0: whole write ignored'};
+  const why = [];
+  /* Exploration mode only: a write that just clears L is accepted on a locked entry. */
+  const lockedOut = cfgLocked(i) && !(!S.strict && !nw.l && nw.a === cur.a && nw.r === cur.r && nw.w === cur.w && nw.x === cur.x);
+  if (lockedOut) why.push(S.strict ? 'region is locked (L=1, RLB=0): whole write ignored' : 'region is locked (L=1, RLB=0), only clearing L is accepted: whole write ignored');
+  const res = reserved(nw.r, nw.w);
+  if (res) why.push('R=0, W=1 is reserved when MML=0: R, W and X are not written (L and A are updated)');
+  if (execRuleBlocked(nw)) why.push(`MML=1, RLB=0, rule 4b: LRWX = ${KEY(nw)} (executable M-mode-only or locked Shared-Region rule): whole write ignored (L, A, R, W, X unchanged)`);
+  if (!why.length) return {ok:true};
+  return {ok:false, partial: res && !lockedOut, msg: why.join(' · ')};
+}
+/* Write a full pmpcfgN value. Each byte is checked on its own: legal bytes are copied to their region;
+   illegal bytes are kept in S.pend (shown red) and re-checked later. A reserved R=0/W=1 byte (MML=0) still
+   updates L and A of its region; any other illegal byte leaves its region untouched. */
+function cfgWriteBytes(n, v) {
+  const applied = [], pending = [], partial = [];
+  for (let j = 0; j < 4; j++) {
+    const i = 4 * n + j, b = Number((v >> BigInt(8 * j)) & 0xFFn), c = cfgByteCheck(i, b);
+    if (c.ok) { Object.assign(S.regs[i], regFromByte(b)); S.pend[i] = null; applied.push(i); }
+    else {
+      S.pend[i] = b;
+      if (c.partial) { const nw = regFromByte(b); S.regs[i].l = nw.l; S.regs[i].a = nw.a; partial.push(i); }
+      pending.push({i, j, b, msg:c.msg, partial:!!c.partial});
+    }
+  }
+  return {applied, pending, partial};
+}
+/* Re-check every kept byte (called when MML changes). Returns the regions that were copied. */
+function cfgRecheck() {
+  const done = [];
+  S.pend.forEach((b, i) => {
+    if (b !== null && cfgByteCheck(i, b).ok) { Object.assign(S.regs[i], regFromByte(b)); S.pend[i] = null; done.push(i); }
+  });
+  return done;
+}
+/* Value shown in the pmpcfgN box: kept (illegal) bytes replace the region bytes. */
+function cfgRegValue(n) {
+  let v = 0n;
+  for (let j = 0; j < 4; j++) { const i = 4 * n + j; v |= BigInt(S.pend[i] ?? cfgByte(S.regs[i])) << BigInt(8 * j); }
+  return v;
+}
+const pendMsgs = n => [0, 1, 2, 3].filter(j => S.pend[4*n + j] !== null).map(j => {
+  const i = 4 * n + j, b = S.pend[i], c = cfgByteCheck(i, b);
+  return `Region ${i} (byte ${j} = ${hex(BigInt(b), 2)}): ${c.ok ? 'identical to the region value' : c.msg}`;
+});
+
+const core = {S, N, AM, setRLB, addrMask, addrLocked: i => addrLocked(i), exportPlan, exportCode, parseCfgText, cfgByteCheck, cfgWriteBytes, cfgRecheck, cfgRegValue, pendMsgs, regFromByte, KEY, BANNED_EXEC, execRuleBlocked, parseSize, setRLB, cfgLocked, napotEncode, NAMES, init, parseHex, bounds, perms, checkAccess, cfgByte, mseccfg,
+              cfgLocked, addrLocked, reserved, hex};
+if (typeof module !== 'undefined' && module.exports) module.exports = core;
+if (typeof document === 'undefined') return;
+
+/* ======================= UI ======================= */
+const CSS = `
+.pmp{--bg:#f5f6f8;--card:#fff;--fg:#1d2330;--muted:#677087;--line:#dde1ea;--accent:#2f6f4f;--head:#9bc58a;
+ --ok:#1f7a3f;--okbg:#dff3e4;--ko:#a32727;--kobg:#fbe3e3;--warn:#8a5a00;--warnbg:#fdf0d2;--lock:#6b3fa0;
+ color:var(--fg);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);padding:20px}
+@media(prefers-color-scheme:dark){.pmp{--bg:#14171e;--card:#1c212b;--fg:#e6e9f0;--muted:#97a0b5;--line:#2e3545;
+ --accent:#5fbf8a;--head:#34503f;--ok:#7fe0a1;--okbg:#1d3a2a;--ko:#ff9a9a;--kobg:#47232a;--warn:#ffd27a;--warnbg:#463716;--lock:#cdb3f2}}
+.pmp *{box-sizing:border-box}
+.pmp h1{font-size:20px;margin:0 0 4px}.pmp .sub{color:var(--muted);margin-bottom:16px}
+.pmp .foot{color:var(--muted);font-size:12px;text-align:center;margin-top:8px;line-height:1.6}
+.pmp .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:16px}
+.pmp .top{display:flex;flex-wrap:wrap;gap:16px;align-items:center}
+.pmp .tog{border:0;cursor:pointer;padding:8px 16px;border-radius:999px;font-weight:700;font-size:14px;background:var(--kobg);color:var(--ko);transition:.15s}
+.pmp .tog.on{background:var(--okbg);color:var(--ok)}
+.pmp .tog:disabled{opacity:.65;cursor:not-allowed}
+.pmp .tog.mode{background:var(--line);color:var(--fg)}.pmp .tog.mode.on{background:var(--warnbg);color:var(--warn)}
+.pmp .pill{padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:var(--line)}
+.pmp code,.pmp .mono{font-family:ui-monospace,Consolas,monospace}
+.pmp .regs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-top:10px}
+.pmp .reg{border:1px solid var(--line);border-radius:8px;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+.pmp .chips{display:flex;gap:4px}.pmp .chip{font:11px ui-monospace,Consolas,monospace;padding:1px 5px;border-radius:4px;background:var(--line);color:var(--muted)}
+.pmp .chip.bad{background:var(--kobg);color:var(--ko);font-weight:700}
+.pmp .reg b{color:var(--accent)}
+.pmp .wrap{overflow-x:auto}
+.pmp table{border-collapse:collapse;width:100%;min-width:1250px}
+.pmp th{background:var(--head);padding:8px;text-align:center;font-size:13px}
+.pmp td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:center;vertical-align:middle}
+.pmp tr:nth-child(even) td{background:rgba(127,127,127,.06)}
+.pmp tr.off td{opacity:.45}.pmp tr.hit td{background:var(--warnbg)!important}
+.pmp td.l{text-align:left}
+.pmp select,.pmp input[type=text]{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 6px;font:inherit}
+.pmp input[type=text]{width:120px;font-family:ui-monospace,Consolas,monospace}
+.pmp input.bad{border-color:var(--ko);background:var(--kobg);color:var(--ko);font-weight:700}
+.pmp .reg input{width:112px;text-align:center}
+.pmp input[readonly]{opacity:.6;cursor:not-allowed;background:transparent}
+.pmp select:disabled{opacity:.4;cursor:not-allowed}
+.pmp .bit{width:34px;height:28px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--muted);cursor:pointer;font-weight:700}
+.pmp .bit.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.pmp .bit.L.on{background:var(--lock);border-color:var(--lock)}
+.pmp .bit.dis{opacity:.35;cursor:not-allowed}.pmp .bit.lk{cursor:not-allowed}.pmp .bit.lk:not(.L){opacity:.55}
+.pmp .perm{display:inline-block;min-width:150px;text-align:left;padding:4px 8px;border-radius:6px}
+.pmp .perm .rwx{font-family:ui-monospace,Consolas,monospace;font-weight:700;letter-spacing:2px;display:block}
+.pmp .perm .lab{font-size:12px}
+.pmp .perm.ok{background:var(--okbg);color:var(--ok)}.pmp .perm.ko{background:var(--kobg);color:var(--ko)}
+.pmp .warn{background:var(--warnbg);color:var(--warn);padding:6px 10px;border-radius:6px;margin-top:8px;font-size:12.5px}
+.pmp .note{color:var(--muted);font-size:12.5px;margin-top:8px}
+.pmp .btn{border:1px solid var(--line);background:var(--card);color:var(--fg);padding:6px 12px;border-radius:6px;cursor:pointer}
+.pmp label{display:inline-flex;gap:6px;align-items:center}
+`;
+
+const SKELETON = `
+<h1>PMP / Smepmp Configurator – 16 regions</h1>
+<div class="sub">Pick the address mode (A) and the L, R, W, X bits of each region: the permissions in <b>M-mode</b> and <b>U-mode</b> are computed from <code>mseccfg</code> (MML, MMWP, RLB).</div>
+<div class="card"><div class="top">
+  <span><b>mseccfg</b></span>
+  <button class="tog" type="button" data-bit="mml"></button>
+  <button class="tog" type="button" data-bit="mmwp"></button>
+  <button class="tog" type="button" data-bit="rlb"></button>
+  <button class="tog mode" type="button" id="modebtn"></button>
+  <span class="pill mono" id="mseccfg"></span><span class="pill">RV32</span>
+  <label>Physical address <select id="pabits"><option value="34">34 bits</option><option value="32">32 bits</option></select></label>
+  <button class="btn" id="reset" type="button">Reset</button>
+</div><div class="regs" id="cfgregs"></div>
+  <div class="note">Type a full 32-bit value in a pmpcfg box (Enter or leave the field): byte 0 → region 4N, byte 1 → 4N+1, byte 2 → 4N+2, byte 3 → 4N+3. <b>Each byte is checked on its own</b>: a legal byte is copied to its region; an illegal byte is <b>kept</b> in the box (<b style="color:var(--ko)">red chip</b>) but its R, W, X are <b>not</b> copied to the table. With MML=0 a reserved R=0/W=1 byte still updates the region's <b>L and A</b>; with MML=1 and RLB=0 a rule-4b byte (LRWX = 1001, 1010, 1011, 1101) is ignored <b>entirely</b> (L, A, R, W, X). Kept bytes are <b>re-checked every time MML or RLB changes</b>, so a byte that is illegal with MML=0 is copied as soon as it becomes legal with MML=1 (and vice versa). Editing a region in the table drops its kept byte. An unreadable value (not hex, empty, more than 8 digits) turns the box red and changes nothing.</div>
+  <div class="warn" id="cfgerr" role="alert" hidden></div></div>
+<div class="card"><b>Access checker</b> <span style="color:var(--muted)">– finds the lowest-numbered region matching any byte of the access</span>
+  <div class="top" style="margin-top:10px">
+    <label>Address (hex) <input type="text" id="caddr" value="0x20400000" spellcheck="false"></label>
+    <label>Size <select id="csize"><option value="1">1 byte</option><option value="2">2 bytes</option><option value="4" selected>4 bytes</option><option value="8">8 bytes</option></select></label>
+    <label>Access type <select id="ctype"><option value="load">Load</option><option value="store">Store</option><option value="fetch">Fetch</option></select></label>
+    <label>Current mode <select id="cpriv"><option value="M">M-mode</option><option value="U">U-mode</option></select></label>
+    <label>mstatus.MPRV <select id="cmprv"><option value="0">0</option><option value="1">1</option></select></label>
+    <label>mstatus.MPP <select id="cmpp"><option value="M">11 (M-mode)</option><option value="U">00 (U-mode)</option></select></label>
+  </div>
+  <div class="note">With MPRV=1, loads and stores executed in M-mode are checked with the privilege held in MPP. Instruction fetch is never affected.</div>
+  <div id="cres" aria-live="polite" style="margin-top:12px"></div></div>
+<div class="card"><b>NAPOT calculator</b> <span style="color:var(--muted)">– enter a start address and a size, get the pmpaddr value</span>
+  <div class="top" style="margin-top:10px">
+    <label>Start address (hex) <input type="text" id="nstart" value="0x20400000" spellcheck="false"></label>
+    <label>Size <input type="text" id="nsize" value="4MB" spellcheck="false"></label>
+    <label>Region <select id="nreg">${Array.from({length:16}, (_, i) => `<option value="${i}">${i}</option>`).join('')}</select></label>
+    <button class="btn" type="button" id="napply">Apply to region (set A = NAPOT)</button>
+  </div>
+  <div class="note">Size in bytes, hex (<code>0x400000</code>) or with a unit B / KB / MB / GB (powers of 1024). It must be a power of two ≥ 8 bytes and the start must be aligned to the size.</div>
+  <div id="nres" aria-live="polite" style="margin-top:10px"></div></div>
+<div class="card"><b>Export</b> <span style="color:var(--muted)">– initialisation code for the current configuration</span>
+  <div class="top" style="margin-top:10px">
+    <label>Format <select id="xlang"><option value="c">C</option><option value="asm">Assembly</option></select></label>
+    <button class="btn" type="button" id="xcopy">Copy</button>
+  </div>
+  <textarea id="xout" readonly rows="14" spellcheck="false" style="width:100%;margin-top:10px;font:12px ui-monospace,Consolas,monospace;background:var(--card);color:var(--fg)"></textarea></div>
+<div class="card"><div class="wrap"><table>
+  <thead><tr><th rowspan="2">#</th><th rowspan="2">A (mode)</th><th colspan="4">pmpcfg bits</th><th rowspan="2">pmpaddr (hex)<br><small>address bits [33:2]</small></th><th rowspan="2">pmpcfg byte</th>
+    <th colspan="2">Result</th><th colspan="3">Decoded from pmpaddr</th></tr>
+  <tr><th>L</th><th>R</th><th>W</th><th>X</th><th>M-mode</th><th>U-mode</th><th>Start</th><th>End (exclusive)</th><th>Size</th></tr></thead>
+  <tbody id="rows"></tbody></table></div>
+  <div class="note" id="mmlnote"></div><div class="warn" id="wmsg" role="status" hidden></div>
+  <div class="note">
+    <b>Lock (L=1)</b> 🔒: with RLB=0, A, R, W, X and pmpaddr are frozen until PMP reset. With <b>RLB=1</b> locked entries can be edited or removed. RLB cannot be set once any entry (even OFF) has L=1 while RLB=0.<br>
+    <b>Physical address</b>: 34 bits by default; with 32 bits, pmpaddr[31:30] are hardwired to 0.<br>
+    <b>NA4</b>: 4 bytes, start = pmpaddr &lt;&lt; 2. <b>NAPOT</b>: size = 2^(N+3), N = trailing 1s of pmpaddr. <b>TOR</b>: pmpaddr[i−1] ≤ address/4 &lt; pmpaddr[i] (region 0 starts at 0). A locked TOR entry also locks pmpaddr[i−1].<br>
+    <b>No match</b>: MMWP=1 → denied everywhere. MMWP=0 → U-mode denied; M-mode granted if MML=0, and if MML=1 load/store granted but <b>fetch denied</b>. Lowest-numbered matching region wins. <br><b>Smepmp rule 4b</b>: when MML=1 and RLB=0, a write that creates an executable M-mode-only rule or a locked Shared-Region rule (LRWX = 1001, 1010, 1011, 1101) is ignored <b>as a whole</b>. With <b>RLB=1</b> these writes are accepted.<br><b>Reserved R=0, W=1</b> (MML=0): the write updates <b>L and A</b>, only R, W and X are ignored.<br><b>Modes</b>: <b>STRICT</b> = MML and MMWP are sticky, as on hardware. <b>EXPLORATION</b> = they can also be cleared, and the L bit of a locked entry can be cleared even with RLB=0, to compare behaviours. <b>Reset</b> returns to the PMP reset state.
+  </div></div>
+<div class="foot">Copyright &copy; 2026 MT.BOUCHAHDA · Licensed under Apache-2.0<br>
+The RISC-V Instruction Set Manual, Volume II: Privileged Architecture, Document Version 20211203<br>
+PMP Enhancements for memory access and execution prevention on Machine mode (Smepmp), Version 1.0, 12/2021</div>`;
+
+const h = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'data') Object.assign(e.dataset, v);
+    else if (k in e) e[k] = v; else e.setAttribute(k, v === true ? '' : v);
+  }
+  e.append(...kids.filter(k => k != null && k !== false));
+  return e;
+};
+const fmtSize = s => {
+  for (const [v, n] of [[1n<<30n,'GB'],[1n<<20n,'MB'],[1n<<10n,'KB']])
+    if (s >= v && s % v === 0n) return `${s/v} ${n} (${s} bytes)`;
+  return `${s} bytes`;
+};
+const rwx = p => p.toUpperCase().replace(/-/g, '·');
+const permCell = (p, lk) => h('span', {class:'perm ' + (p === '---' ? 'ko' : 'ok')},
+  h('span', {class:'rwx'}, rwx(p)), h('span', {class:'lab'}, (lk && p !== '---' ? 'Locked – ' : '') + NAMES[p]));
+
+function decodeCells(i) {
+  const td = (txt, extra) => h('td', {class:'l mono', ...extra}, txt);
+  if (S.regs[i].a === 1 && !bounds(i)) return [h('td', {class:'l', colSpan:3}, 'Empty TOR range: never matches')];
+  const b = bounds(i);
+  if (!b) return ['—','—','—'].map(t => h('td', {class:'l'}, t));
+  const size = b.hi - b.lo;
+  const how = b.tor ? 'TOR: start = previous pmpaddr << 2, end = pmpaddr << 2' : b.n === null ? 'NA4: size = 4 bytes, start = pmpaddr << 2'
+    : `NAPOT: N = ${b.n} trailing 1s → size = 2^(${b.n}+3) bytes; start = (pmpaddr with its low 1s cleared) << 2`;
+  return [td(hex(b.lo), {title:how}),
+          td(hex(b.hi), {title:`end = start + size (exclusive); last byte = ${hex(b.hi - 1n)}`}),
+          (() => {
+            const c = td(fmtSize(size), {title:how});
+            c.append(h('br'), h('span', {style:'color:var(--muted)'},
+              `0x${size.toString(16).toUpperCase()}${b.n !== null ? ' · N = ' + b.n : ''}`));
+            return c;
+          })()];
+}
+
+function mount(host) {
+  host.classList.add('pmp');
+  host.innerHTML = SKELETON;
+  const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
+  const $ = id => host.querySelector('#' + id);
+  let notice = '';
+
+  const query = () => ({
+    addr: parseHex($('caddr').value, 9) ?? 0n, type: $('ctype').value, cur: $('cpriv').value,
+    mprv: $('cmprv').value === '1', mpp: $('cmpp').value, size: +$('csize').value });
+
+  function renderCheck(r) {
+    const tn = {load:'Load', store:'Store', fetch:'Fetch'}[r.type];
+    const fault = {load:'Load access fault', store:'Store/AMO access fault', fetch:'Instruction access fault'}[r.type];
+    const need = {load:'R', store:'W', fetch:'X'}[r.type];
+    const pn = r.priv === 'M' ? 'M-mode' : 'U-mode';
+    const mn = r.viaMprv ? `MPRV=1: this ${tn.toLowerCase()} uses mstatus.MPP (${r.mpp === 'M' ? '11 = M-mode' : '00 = U-mode'}) instead of the current mode`
+      : r.mprv ? (r.type === 'fetch' ? 'MPRV has no effect on instruction fetch' : 'MPRV=1 ignored: it only affects loads/stores executed in M-mode') : '';
+    const match = h('div', {style:'margin:6px 0'});
+    let why;
+    if (r.idx >= 0) {
+      const g = S.regs[r.idx], b = bounds(r.idx);
+      match.append(`Region `, h('b', {}, r.idx), ` (${AM[g.a]}): range ${hex(b.lo)} to ${hex(b.hi)} (end excluded), access of ${r.size} byte(s)`);
+      if (r.matches.length > 1) match.append(h('br'), h('span', {style:'color:var(--muted)'},
+        `Other matching regions (ignored, lowest number wins): ${r.matches.slice(1).join(', ')}`));
+      match.append(h('br'), `Region permission in ${pn}: `, h('b', {class:'mono'}, rwx(r.p)), ` (${NAMES[r.p]})`);
+      why = r.partial ? `the access is only partly inside region ${r.idx} → ${fault}`
+        : r.ok ? `${need} permission is granted` : `${need} permission is missing → ${fault}`;
+    } else {
+      match.append('No region matches this address.');
+      why = r.ok ? 'no match: M-mode is allowed by default (MMWP=0)'
+        : S.mmwp ? `no match and MMWP=1: denied in every mode → ${fault}`
+        : r.priv === 'U' ? `no match: U-mode is denied by default → ${fault}`
+        : `no match, MML=1: M-mode instruction fetch is denied by default → ${fault}`;
+    }
+    $('cres').replaceChildren(
+      h('div', {}, 'Address ', h('b', {class:'mono'}, hex(r.addr)), ` · ${tn} · current mode ${r.cur} · `,
+        h('b', {}, `effective privilege ${pn}`), ` · MML=${+S.mml}`),
+      mn && h('div', {style:'color:var(--muted)'}, mn), match,
+      h('div', {class:'perm ' + (r.ok ? 'ok' : 'ko'), style:'min-width:0'},
+        h('span', {class:'rwx', style:'letter-spacing:0'}, r.ok ? '✔ ACCESS SUCCESS' : '✘ ACCESS FAILED'),
+        h('span', {class:'lab'}, why)));
+  }
+
+  function renderCalc() {
+    const r = napotEncode($('nstart').value, $('nsize').value);
+    $('nstart').classList.toggle('bad', parseHex($('nstart').value, 9) === null);
+    $('nsize').classList.toggle('bad', parseSize($('nsize').value) === null);
+    if (r.err) return $('nres').replaceChildren(h('div', {class:'warn'}, r.err));
+    $('nres').replaceChildren(
+      h('div', {}, 'pmpaddr = ', h('b', {class:'mono', style:'font-size:16px'}, r.hex),
+        h('span', {style:'color:var(--muted)'}, `   (N = ${r.n} trailing ones, size = 2^${r.n + 3})`)),
+      h('div', {style:'color:var(--muted)'}, `Range ${hex(r.start)} ≤ address < ${hex(r.end)} · ${fmtSize(r.size)}`),
+      h('div', {style:'color:var(--muted)'}, 'pmpaddr = (start >> 2) | (size / 8 − 1)  ·  pmpcfg A field = NAPOT (11)'));
+  }
+  let cfgErr = {};                       /* unreadable drafts (DOM only); kept bytes live in S.pend */
+  const chipSpecs = n => [0,1,2,3].map(j => { const i = 4*n + j, b = S.pend[i] ?? cfgByte(S.regs[i]);
+    return {t:`${i}:${b.toString(16).toUpperCase().padStart(2, '0')}`, bad:S.pend[i] !== null,
+            title:S.pend[i] === null ? `Region ${i} byte` : cfgByteCheck(i, S.pend[i]).partial ? `Region ${i}: kept; L and A updated, R/W/X not written` : `Region ${i}: kept; whole write ignored`}; });
+  function showCfgErr() {
+    const parts = [];
+    [0,1,2,3].forEach(n => { const m = [...(cfgErr[n] || []), ...pendMsgs(n)]; if (m.length) parts.push(`pmpcfg${n}: ${m.join(' · ')}`); });
+    const kept = S.pend.some(b => b !== null);
+    $('cfgerr').hidden = !parts.length;
+    $('cfgerr').textContent = (kept ? 'Kept in red, not copied to the table (re-checked when MML or RLB changes) – ' : '') + parts.join('   |   ');
+  }
+  function paintCfg(n, normalize) {      /* refresh one pmpcfg box without rebuilding it (keeps the caret) */
+    const inp = host.querySelector(`input[data-k="cfg"][data-i="${n}"]`); if (!inp) return;
+    const msgs = [...(cfgErr[n] || []), ...pendMsgs(n)], bad = msgs.length > 0;
+    inp.classList.toggle('bad', bad); inp.setAttribute('aria-invalid', String(bad));
+    inp.title = bad ? msgs.join('\n') : inp.dataset.def;
+    if (normalize) inp.value = hex(cfgRegValue(n));
+    host.querySelectorAll(`.chips[data-r="${n}"] .chip`).forEach((c, j) => {
+      const sp = chipSpecs(n)[j]; c.textContent = sp.t; c.title = sp.title; c.classList.toggle('bad', sp.bad); });
+    showCfgErr();
+  }
+  function render(opts = {}) {
+    const fetch_ = $('ctype').value === 'fetch';
+    $('cmprv').disabled = $('cmpp').disabled = fetch_;
+    const ae = document.activeElement;
+    const keep = ae && ae.dataset && ae.dataset.k === 'addr' && host.contains(ae)
+      ? {i:ae.dataset.i, s:ae.selectionStart, e:ae.selectionEnd} : null;
+    const chk = checkAccess(query());
+
+    host.querySelectorAll('.tog[data-bit]').forEach(b => {
+      const k = b.dataset.bit, on = S[k];
+      b.title = S.strict && on ? 'Sticky: cannot be cleared until PMP reset' : '';
+      b.textContent = `${k.toUpperCase()} = ${+on}`; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on);
+    });
+    const mb = $('modebtn');
+    mb.textContent = S.strict ? 'MODE: STRICT (runtime writes)' : 'MODE: EXPLORATION';
+    mb.classList.toggle('on', S.strict); mb.setAttribute('aria-pressed', String(S.strict));
+    mb.title = S.strict ? 'MML and MMWP are sticky. Click to return to exploration mode.'
+                        : 'What-if mode: MML, MMWP and L can be cleared, which real hardware does not allow. Click for strict rules.';
+    $('mseccfg').textContent = 'mseccfg = ' + hex(BigInt(mseccfg()));
+    $('mmlnote').innerHTML = S.mml
+      ? '<b>MML = 1</b>: L,R,W,X are reinterpreted (Smepmp). L = 1: rule enforced in M-mode (locked); L = 0: rule enforced in U-mode; some RWX encodings define shared regions.'
+      : '<b>MML = 0</b>: classic PMP. M-mode has full access except on locked regions; U-mode applies R, W, X. R=0 &amp; W=1 is <b>reserved</b> (WARL): a write of it updates L and A, but R, W and X are not written.';
+    const wm = $('wmsg'); wm.hidden = !notice; wm.textContent = notice;
+
+    const rows = S.regs.map((g, i) => {
+      const p = perms(g), lk = cfgLocked(i), alk = addrLocked(i);
+      const lkTitle = 'Locked (L=1, RLB=0): cannot be modified until PMP reset';
+      const bit = k => {
+        const nxt = {...g, [k]: 1 - g[k]};
+        const blk = !lk && execRuleBlocked(nxt);
+        const dis = (!lk && ((k === 'w' && reserved(g.r, 1 - g.w)) || (k === 'r' && reserved(1 - g.r, g.w)))) || blk;
+        return h('td', {}, h('button', {type:'button', class:`bit ${k === 'l' ? 'L' : ''} ${g[k] ? 'on' : ''} ${dis ? 'dis' : ''} ${lk && (k !== 'l' || S.strict) ? 'lk' : ''}`,
+          data:{i, k}, 'aria-pressed':String(!!g[k]), 'aria-label':`Region ${i} bit ${k.toUpperCase()}`,
+          title: lk ? (k === 'l' && !S.strict ? 'Exploration mode: click to clear L (not possible on hardware with RLB=0)' : lkTitle) : blk ? `Ignored: with MML=1 (RLB=0) an executable M-mode-only or locked Shared-Region rule (LRWX = ${KEY(nxt)}) cannot be added` : dis ? 'Reserved combination (R=0, W=1) when MML=0' : null}, g[k]));
+      };
+      const tr = h('tr', {class:[g.a === 0 ? 'off' : '', chk.idx === i ? 'hit' : ''].join(' ').trim()},
+        h('td', {}, h('b', {}, i), g.l ? ' 🔒' : ''),
+        h('td', {}, h('select', {data:{i, k:'a'}, disabled:lk, title:lk ? lkTitle : null},
+          ...AM.map((n, v) => h('option', {value:v, selected:g.a === v}, n)))),
+        bit('l'), bit('r'), bit('w'), bit('x'),
+        h('td', {}, h('input', {type:'text', value:g.addr, data:{i, k:'addr'}, spellcheck:false, readOnly:alk,
+          'aria-label':`pmpaddr${i}`, title:torLocks(i) ? `Locked by the locked TOR region ${i+1}` : alk ? lkTitle : null})),
+        h('td', {class:'mono'}, hex(BigInt(cfgByte(g)), 2)),
+        h('td', {title:p.label}, permCell(p.m, g.l)), h('td', {title:p.label}, permCell(p.u, g.l)),
+        ...decodeCells(i));
+      return tr;
+    });
+    $('rows').replaceChildren(...rows);
+
+    if (!opts.fromCfg) {          /* full render: rebuild the pmpcfg boxes from the table + kept bytes (drops unreadable drafts) */
+      cfgErr = {};
+      $('cfgregs').replaceChildren(...[0,1,2,3].map(r => {
+        const def = `Write a full pmpcfg${r} value: byte j goes to region ${4*r}+j`, msgs = pendMsgs(r), bad = msgs.length > 0;
+        return h('div', {class:'reg'}, h('b', {}, `pmpcfg${r}`),
+          h('input', {type:'text', value:hex(cfgRegValue(r)), spellcheck:false, class:bad ? 'bad' : null, data:{i:r, k:'cfg', def},
+            title:bad ? msgs.join('\n') : def, 'aria-label':`pmpcfg${r} value (hex)`, 'aria-invalid':String(bad)}),
+          h('span', {class:'chips', data:{r}}, ...chipSpecs(r).map(c => h('span', {class:'chip' + (c.bad ? ' bad' : ''), title:c.title}, c.t))));
+      }));
+    }
+    showCfgErr();
+    renderCheck(chk);
+    $('xout').value = exportCode($('xlang').value);
+    renderCalc();
+    if (keep) {
+      const inp = host.querySelector(`input[data-i="${keep.i}"][data-k="addr"]`);
+      if (inp) { inp.focus(); try { inp.setSelectionRange(keep.s, keep.e); } catch (_) {} }
+    }
+  }
+
+  const lockMsg = (i, tail) => `Region ${i} is locked (L=1, RLB=0) until PMP reset. ${tail}`;
+  $('modebtn').onclick = () => {
+    S.strict = !S.strict;
+    notice = S.strict ? 'STRICT mode: MML and MMWP are sticky. Use Reset to restart from the PMP reset state.'
+                      : 'EXPLORATION mode: MML, MMWP and L can be cleared (not possible on real hardware).';
+    render();
+  };
+  host.querySelectorAll('.tog[data-bit]').forEach(b => b.onclick = () => {
+    const k = b.dataset.bit;
+    if (k !== 'rlb' && S.strict && S[k]) { notice = `mseccfg.${k.toUpperCase()} is sticky: once set it cannot be cleared until PMP reset (use Reset).`; return render(); }
+    notice = '';
+    if (k !== 'rlb') S[k] = !S[k];
+    else if (!setRLB(!S.rlb)) notice = 'Write ignored: RLB cannot be set while any entry has L=1 (use Reset).';
+    if (k === 'mml' && !S.mml) {          /* MML 1 -> 0: R=0,W=1 becomes reserved; WARL clears W */
+      const fixed = [];
+      S.regs.forEach((g, i) => { if (!g.r && g.w) { g.w = 0; fixed.push(i); } });
+      if (fixed.length) notice = `WARL: R=0, W=1 is reserved when MML=0. W was cleared in region(s) ${fixed.join(', ')}.`;
+    }
+    if (k === 'mml' || k === 'rlb') {   /* kept (illegal) pmpcfg bytes are checked again */
+      const done = cfgRecheck();
+      if (done.length) notice += (notice ? ' ' : '') + `Kept pmpcfg byte(s) are now legal and were copied to region(s) ${done.join(', ')}.`;
+    }
+    render();
+  });
+  ['nstart', 'nsize'].forEach(id => $(id).addEventListener('input', renderCalc));
+  $('napply').onclick = () => {
+    const r = napotEncode($('nstart').value, $('nsize').value), i = +$('nreg').value;
+    if (r.err) { notice = r.err; return render(); }
+    if (cfgLocked(i)) { notice = lockMsg(i, 'Nothing applied.'); return render(); }
+    if (addrLocked(i)) { notice = `pmpaddr${i} is locked by the TOR region ${i+1}. Nothing applied.`; return render(); }
+    S.pend[i] = null; S.regs[i].a = 3; S.regs[i].addr = r.hex;
+    notice = `Region ${i} set to NAPOT with pmpaddr = ${r.hex}.`; render();
+  };
+  const cfgWrite = (inp, commit) => {
+    const n = +inp.dataset.i, p = parseCfgText(inp.value);
+    if (p.err) { cfgErr[n] = [p.err]; return paintCfg(n, false); }          /* unreadable: nothing changes */
+    delete cfgErr[n];
+    if (commit || p.digits === 8) {                                          /* 8 digits typed, or Enter/blur */
+      const r = cfgWriteBytes(n, p.v);
+      const whole = r.pending.filter(x => !x.partial).map(x => x.i);
+      notice = `pmpcfg${n} = ${hex(p.v)}: ` + (r.applied.length ? `region(s) ${r.applied.join(', ')} copied` : 'no region fully copied')
+             + (r.partial.length ? `; region(s) ${r.partial.join(', ')}: L and A updated, R/W/X not written (kept)` : '')
+             + (whole.length ? `; region(s) ${whole.join(', ')}: whole write ignored (kept)` : '') + '.';
+      render({fromCfg:true});
+      paintCfg(n, commit);
+    } else paintCfg(n, false);
+  };
+  $('cfgregs').addEventListener('input',  e => { if (e.target.dataset.k === 'cfg') cfgWrite(e.target, false); });
+  $('cfgregs').addEventListener('change', e => { if (e.target.dataset.k === 'cfg') cfgWrite(e.target, true); });
+  $('reset').onclick = () => { init(); notice = ''; render(); };
+  $('pabits').onchange = e => {
+    S.pa = +e.target.value;
+    S.regs.forEach((g, i) => { g.addr = hex(addrOf(i)); });
+    notice = `Physical address width set to ${S.pa} bits.`; render();
+  };
+  ['caddr','csize','ctype','cpriv','cmprv','cmpp'].forEach(id => $(id).addEventListener('input', () => {
+    if (id === 'caddr') $('caddr').classList.toggle('bad', parseHex($('caddr').value, 9) === null);
+    render();
+  }));
+
+  $('xlang').onchange = () => render();
+  $('xcopy').onclick = () => { $('xout').select(); (navigator.clipboard?.writeText($('xout').value) ?? Promise.reject()).catch(() => document.execCommand('copy')); };
+  $('rows').addEventListener('click', e => {
+    const t = e.target.closest('.bit'); if (!t) return;
+    const i = +t.dataset.i, k = t.dataset.k, g = S.regs[i];
+    S.pend[i] = null;                                    /* the table takes over this region: drop its kept byte */
+    if (cfgLocked(i) && (k !== 'l' || S.strict)) { notice = lockMsg(i, 'Write ignored.'); return render(); }
+    const nxt = {...g, [k]: 1 - g[k]};
+    if (reserved(nxt.r, nxt.w)) { notice = `Region ${i}: R=0, W=1 is a reserved combination when MML=0 (WARL) – R/W/X write ignored (L and A are not affected).`; return render(); }
+    if (execRuleBlocked(nxt)) { notice = `Region ${i}: with MML=1 and RLB=0 an executable rule that is M-mode-only or a locked Shared-Region (LRWX = ${KEY(nxt)}) cannot be added – whole write ignored (L, A, R, W, X unchanged).`; return render(); }
+    notice = ''; g[k] = nxt[k]; render();
+  });
+  $('rows').addEventListener('input', e => {
+    const t = e.target; if (t.dataset.k !== 'addr') return;
+    const i = +t.dataset.i, v = parseHex(t.value);
+    t.classList.toggle('bad', v === null);
+    if (v === null || addrLocked(i)) return;           /* invalid or locked: keep previous valid value */
+    const m = v & addrMask();
+    if (m !== v) { S.regs[i].addr = hex(m); notice = `Region ${i}: pmpaddr[31:30] are hardwired to 0 with 32-bit PA, value masked to ${hex(m)}.`; }
+    else { S.regs[i].addr = t.value.trim() || '0'; notice = ''; }
+    render();
+  });
+  $('rows').addEventListener('change', e => {
+    const t = e.target; if (t.dataset.k !== 'a' || cfgLocked(+t.dataset.i)) return;
+    S.pend[+t.dataset.i] = null; S.regs[+t.dataset.i].a = +t.value; render();
+  });
+  render();
+}
+
+function autoMount() {
+  mount(document.getElementById('pmp-app') || document.body);
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', autoMount); else autoMount();
+core.mount = mount;
+root.PMP = core;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+</body>
+</html>
