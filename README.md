@@ -2,6 +2,10 @@
 
 A single-file web tool to configure, understand and check the 16 Physical Memory Protection (PMP) regions of an RV32 core, including the Smepmp extension.
 
+**[Try the live demo](https://mt-bouchahda-rv.github.io/riscv-pmp-configurator/)**
+
+[![PMP / Smepmp Configurator screenshot](docs/screenshot.png)](https://mt-bouchahda-rv.github.io/riscv-pmp-configurator/)
+
 No installation, no dependencies: open `index.html` in a browser.
 
 ## Features
@@ -62,7 +66,7 @@ Review the code before using it on hardware: the code running the sequence, its 
 - RV32 only; 16 regions; granularity G=0.
 - Physical address width: 34 bits, or 32 bits (`pmpaddr[31:30]` read as zero).
 - `pmpcfg` is WARL, so real cores may treat illegal writes differently. Here, with MML=0, writing R=0/W=1 updates L and A only.
-- **Strict** mode keeps MML and MMWP sticky; **Exploration** mode (default) also lets you clear them, and clear the L bit of a locked entry with RLB=0, which hardware does not allow. The table of ignored writes below describes Strict mode.
+- **Strict** mode keeps MML and MMWP sticky; **Exploration** mode (default) also lets you clear them, and clear the L bit of a locked entry with RLB=0, which hardware does not allow. The table of ignored writes above describes Strict mode.
 - The exported sequence assumes a core that implements `mseccfg.RLB` when it uses it.
 - Misaligned accesses that a core splits into several accesses are not modelled.
 
